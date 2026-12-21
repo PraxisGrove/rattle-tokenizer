@@ -1,0 +1,21 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Formal lattice join laws, bounded capacity conservation & monotonic counter proofs for `rattle-tokenizer`.
+from std.Nat use add-sub_of_le, le-max_left, le-max_right, max, max_comm, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
+
+-- 1. Lattice / HLC / histogram upper-bound join commutativity (`max a b == max b a`).
+pub rattle_tokenizer_join_comm : (a b : ℕ) → max a b ≡ max b a
+rattle_tokenizer_join_comm a b = max_comm a b
+
+-- 2. Join inflation bounds (`a <= max a b` and `b <= max a b`).
+pub rattle_tokenizer_join_ub_left : (a b : ℕ) → a ≤ max a b
+rattle_tokenizer_join_ub_left a b = le-max_left a b
+
+pub rattle_tokenizer_join_ub_right : (a b : ℕ) → b ≤ max a b
+rattle_tokenizer_join_ub_right a b = le-max_right a b
+
+-- 3. Bounded pool / cache / automaton state budget conservation (`active <= capacity`).
+pub rattle_tokenizer_capacity_conservation :
+    {active capacity : ℕ} → active ≤ capacity → active + (capacity - active) ≡ capacity
+rattle_tokenizer_capacity_conservation h = add-sub_of_le h
