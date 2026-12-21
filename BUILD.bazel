@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "rattle_tokenizer",
+    proved = False,
+    visibility = ["//visibility:public"],
+    deps = [
+        "@rattle//library/std",
+        "@rattle_crypto//:rattle_crypto",
+    ],
+)
+
+rattle_test(
+    name = "rattle_tokenizer_test",
+    crate = ":rattle_tokenizer",
+    proved = False,
+)

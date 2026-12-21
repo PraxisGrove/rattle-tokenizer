@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""rattle-tokenizer: Byte-level BPE tokenizer, .tiktoken rank codec, and subword trainer."""
+
+module(
+    name = "rattle_tokenizer",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle")
+bazel_dep(name = "rattle_bigint", version = "0.1.0")
+bazel_dep(name = "rattle_crypto", version = "0.2.0")
+
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)
+
+git_override(
+    module_name = "rattle_bigint",
+    commit = "118e6d0db990fa526535d1d1b33c6cfb2dc579e5",
+    remote = "https://github.com/PraxisGrove/rattle-bigint.git",
+)
+
+git_override(
+    module_name = "rattle_crypto",
+    commit = "3fd6786b14c2e31ecfbfdbfc8897f90d012296db",
+    remote = "https://github.com/PraxisGrove/rattle-crypto.git",
+)

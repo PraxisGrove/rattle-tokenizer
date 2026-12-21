@@ -1,0 +1,5 @@
+from RattleGenerated.Prelude use Bool, leb, ℕ
+
+-- Valid IPv6 CIDR prefix length invariant: prefix_bits <= 128.
+abbrev pub valid_cidr_prefix_v6 : ℕ → Bool
+valid_cidr_prefix_v6 prefix_bits = leb prefix_bits 128

@@ -1,0 +1,637 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-tokenizer`: Pure-Rattle byte-level BPE tokenizer, `.tiktoken` rank codec,
+//! `cl100k`-style Unicode pre-tokenizer, and deterministic BPE merge trainer.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use rattle_crypto::encoding::{decode_base64, encode_base64};
+use std::collections::HashMap;
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TokenizerError {
+    InvalidBase64(usize),
+    MalformedTiktokenLine(usize),
+    InvalidRank(usize),
+    UnknownTokenId(u32),
+    InvalidUtf8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreTokenizerMode {
+    /// Applies `cl100k`/`o200k`-style contractions, Unicode words, 1..=3 digits, punctuation, and whitespace splitting.
+    Cl100kUnicode,
+    /// Treats the entire input string as a single byte sequence without pre-splitting.
+    ByteLevelRaw,
+}
+
+/// Deterministic, linear-time `cl100k`/`o200k`-style pre-tokenizer without regex backtracking.
+pub fn pre_tokenize_cl100k(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    if text.is_empty() {
+        return out;
+    }
+
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let n = chars.len();
+    let slice_range = |start_idx: usize, end_idx: usize| -> &str {
+        let b_start = chars[start_idx].0;
+        let b_end = if end_idx < n {
+            chars[end_idx].0
+        } else {
+            text.len()
+        };
+        &text[b_start..b_end]
+    };
+
+    let mut i = 0;
+    while i < n {
+        let c = chars[i].1;
+
+        // 1. Contractions: 's, 't, 're, 've, 'm, 'll, 'd (case-insensitive ASCII)
+        if c == '\'' && i + 1 < n {
+            let c1 = chars[i + 1].1.to_ascii_lowercase();
+            if i + 2 < n {
+                let c2 = chars[i + 2].1.to_ascii_lowercase();
+                if (c1 == 'r' && c2 == 'e')
+                    || (c1 == 'v' && c2 == 'e')
+                    || (c1 == 'l' && c2 == 'l')
+                {
+                    out.push(slice_range(i, i + 3));
+                    i += 3;
+                    continue;
+                }
+            }
+            if c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd' {
+                out.push(slice_range(i, i + 2));
+                i += 2;
+                continue;
+            }
+        }
+
+        // 2. Leading single space/symbol before a Unicode letter run: `[^\r\n\p{L}\p{N}]?\p{L}+`
+        if c.is_alphabetic()
+            || (c != '\r'
+                && c != '\n'
+                && !c.is_numeric()
+                && i + 1 < n
+                && chars[i + 1].1.is_alphabetic())
+        {
+            let start = i;
+            i += 1;
+            while i < n && chars[i].1.is_alphabetic() {
+                i += 1;
+            }
+            out.push(slice_range(start, i));
+            continue;
+        }
+
+        // 3. 1 to 3 numeric digits: `\p{N}{1,3}`
+        if c.is_numeric() {
+            let start = i;
+            let mut count = 0;
+            while i < n && chars[i].1.is_numeric() && count < 3 {
+                i += 1;
+                count += 1;
+            }
+            out.push(slice_range(start, i));
+            continue;
+        }
+
+        // 4. Optional single space + punctuation/symbols + optional trailing CR/LF:
+        //    ` ?[^\s\p{L}\p{N}]+[\r\n]*`
+        let is_punct = |ch: char| !ch.is_whitespace() && !ch.is_alphabetic() && !ch.is_numeric();
+        if is_punct(c) || (c == ' ' && i + 1 < n && is_punct(chars[i + 1].1)) {
+            let start = i;
+            if c == ' ' {
+                i += 1;
+            }
+            while i < n && is_punct(chars[i].1) {
+                i += 1;
+            }
+            while i < n && (chars[i].1 == '\r' || chars[i].1 == '\n') {
+                i += 1;
+            }
+            out.push(slice_range(start, i));
+            continue;
+        }
+
+        // 5. Whitespace runs:
+        //    - If the whitespace run contains `\r` or `\n`, consume through the last newline (`\s*[\r\n]+`).
+        //    - Otherwise if multiple spaces precede a non-whitespace char, leave the final space attached
+        //      to the next word (`\s+(?!\S)`).
+        if c.is_whitespace() {
+            let start = i;
+            let mut last_newline_end: Option<usize> = None;
+            let mut j = i;
+            while j < n && chars[j].1.is_whitespace() {
+                if chars[j].1 == '\r' || chars[j].1 == '\n' {
+                    last_newline_end = Some(j + 1);
+                }
+                j += 1;
+            }
+            if let Some(nl_end) = last_newline_end {
+                out.push(slice_range(start, nl_end));
+                i = nl_end;
+            } else if j < n && j - start > 1 {
+                // Leave the single space right before the next non-whitespace token
+                out.push(slice_range(start, j - 1));
+                i = j - 1;
+            } else {
+                out.push(slice_range(start, j));
+                i = j;
+            }
+            continue;
+        }
+
+        // Fallback single scalar
+        out.push(slice_range(i, i + 1));
+        i += 1;
+    }
+
+    out
+}
+
+#[derive(Clone)]
+pub struct BpeTokenizer {
+    encoder: HashMap<Vec<u8>, u32>,
+    decoder: HashMap<u32, Vec<u8>>,
+    special_to_id: HashMap<String, u32>,
+    id_to_special: HashMap<u32, String>,
+    special_sorted: Vec<(String, u32)>,
+    mode: PreTokenizerMode,
+    next_id: u32,
+}
+
+impl BpeTokenizer {
+    /// Creates a byte-level BPE tokenizer initialized with all 256 raw single-byte tokens (`0..=255`).
+    pub fn with_base_256(mode: PreTokenizerMode) -> BpeTokenizer {
+        let mut encoder = HashMap::with_capacity(512);
+        let mut decoder = HashMap::with_capacity(512);
+        let mut b = 0u32;
+        while b < 256 {
+            let v = vec![b as u8];
+            encoder.insert(v.clone(), b);
+            decoder.insert(b, v);
+            b += 1;
+        }
+        BpeTokenizer {
+            encoder,
+            decoder,
+            special_to_id: HashMap::new(),
+            id_to_special: HashMap::new(),
+            special_sorted: Vec::new(),
+            mode,
+            next_id: 256,
+        }
+    }
+
+    /// Creates a ready-to-use byte-level BPE tokenizer pre-loaded with 256 base bytes,
+    /// high-frequency English/code/JSON subword merges, and standard chat special tokens.
+    pub fn default_english_bpe() -> BpeTokenizer {
+        let mut tok = BpeTokenizer::with_base_256(PreTokenizerMode::Cl100kUnicode);
+        let merges: &[&[u8]] = &[
+            b" t", b" a", b" s", b" i", b" o", b" c", b" p", b" f", b" m", b" b", b" w", b" d",
+            b" e", b" r", b" n", b" l", b"th", b"he", b"in", b"er", b"an", b"re", b"on", b"at",
+            b"en", b"nd", b"ti", b"es", b"or", b"te", b"of", b"ed", b"is", b"it", b"al", b"ar",
+            b"st", b"to", b"nt", b"ng", b"se", b"ha", b"as", b"ou", b"io", b"le", b"ve", b"co",
+            b"me", b"de", b"hi", b"ri", b"ro", b"ic", b"ne", b"ea", b"ra", b"ce", b"li", b"ch",
+            b"ll", b"be", b"ma", b"si", b"om", b"ur", b"  ", b"    ", b"\n ", b"{\"", b"\":\"",
+            b"\",\"", b"\"}", b": ", b", ", b"->", b"==", b"!=", b"<=", b">=", b"::",
+            b" the", b"the", b"ing", b"and", b" and", b"tion", b" for", b"for", b" that",
+            b" with", b"with", b"ent", b"ion", b"ter", b" you", b"ver", b"all", b" this",
+            b"model", b" model", b"token", b" token", b"user", b"system", b"assistant",
+            b"content", b"message", b"messages", b"role", b"function", b"return", b"true",
+            b"false", b"null",
+        ];
+        for piece in merges {
+            // Ensure intermediate prefixes exist so BPE pairwise merges can reach multi-byte tokens!
+            if piece.len() >= 2 {
+                let mut prefix_len = 2;
+                while prefix_len <= piece.len() {
+                    let sub = &piece[..prefix_len];
+                    if !tok.encoder.contains_key(sub) {
+                        let rank = tok.next_id;
+                        tok.add_merge_token(sub.to_vec(), rank);
+                    }
+                    prefix_len += 1;
+                }
+            }
+        }
+        tok.register_special_token("<|endoftext|>", 100_257);
+        tok.register_special_token("<|im_start|>", 100_264);
+        tok.register_special_token("<|im_end|>", 100_265);
+        tok
+    }
+
+    /// Loads a `.tiktoken` vocabulary (`<base64_token_bytes> <uint32_rank>` per non-empty line).
+    pub fn from_tiktoken(
+        tiktoken_text: &str,
+        mode: PreTokenizerMode,
+    ) -> Result<BpeTokenizer, TokenizerError> {
+        let mut encoder = HashMap::new();
+        let mut decoder = HashMap::new();
+        let mut max_rank = 0u32;
+
+        for (idx, raw_line) in tiktoken_text.lines().enumerate() {
+            let line_no = idx + 1;
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let b64 = parts
+                .next()
+                .ok_or(TokenizerError::MalformedTiktokenLine(line_no))?;
+            let rank_str = parts
+                .next()
+                .ok_or(TokenizerError::MalformedTiktokenLine(line_no))?;
+            if parts.next().is_some() {
+                return Err(TokenizerError::MalformedTiktokenLine(line_no));
+            }
+            let token_bytes =
+                decode_base64(b64).map_err(|_| TokenizerError::InvalidBase64(line_no))?;
+            let rank: u32 = rank_str
+                .parse()
+                .map_err(|_| TokenizerError::InvalidRank(line_no))?;
+            if rank >= max_rank {
+                max_rank = rank.saturating_add(1);
+            }
+            encoder.insert(token_bytes.clone(), rank);
+            decoder.insert(rank, token_bytes);
+        }
+
+        Ok(BpeTokenizer {
+            encoder,
+            decoder,
+            special_to_id: HashMap::new(),
+            id_to_special: HashMap::new(),
+            special_sorted: Vec::new(),
+            mode,
+            next_id: max_rank,
+        })
+    }
+
+    /// Serializes all non-special BPE tokens into canonical rank-ordered `.tiktoken` lines.
+    pub fn to_tiktoken(&self) -> String {
+        let mut entries: Vec<(u32, &Vec<u8>)> =
+            self.decoder.iter().map(|(&id, bytes)| (id, bytes)).collect();
+        entries.sort_by_key(|(id, _)| *id);
+
+        let mut out = String::new();
+        for (rank, bytes) in entries {
+            out.push_str(&encode_base64(bytes));
+            out.push(' ');
+            out.push_str(&rank.to_string());
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Trains a deterministic byte-level BPE tokenizer from `corpus` up to `target_vocab_size` (>= 256).
+    pub fn train_bpe(
+        corpus: &str,
+        target_vocab_size: usize,
+        mode: PreTokenizerMode,
+    ) -> BpeTokenizer {
+        let mut tok = BpeTokenizer::with_base_256(mode);
+        if target_vocab_size <= 256 || corpus.is_empty() {
+            return tok;
+        }
+
+        let chunks: Vec<&str> = match mode {
+            PreTokenizerMode::Cl100kUnicode => pre_tokenize_cl100k(corpus),
+            PreTokenizerMode::ByteLevelRaw => vec![corpus],
+        };
+        let mut sequences: Vec<Vec<u32>> = chunks
+            .into_iter()
+            .filter(|c| !c.is_empty())
+            .map(|c| c.as_bytes().iter().map(|&b| b as u32).collect())
+            .collect();
+
+        while (tok.vocab_size() - tok.special_to_id.len()) < target_vocab_size {
+            let mut counts: HashMap<(u32, u32), usize> = HashMap::new();
+            for seq in &sequences {
+                if seq.len() < 2 {
+                    continue;
+                }
+                let mut i = 0;
+                while i + 1 < seq.len() {
+                    let pair = (seq[i], seq[i + 1]);
+                    *counts.entry(pair).or_insert(0) += 1;
+                    i += 1;
+                }
+            }
+
+            let mut best_pair: Option<((u32, u32), usize)> = None;
+            for (&pair, &cnt) in &counts {
+                if cnt < 2 {
+                    continue;
+                }
+                match best_pair {
+                    None => best_pair = Some((pair, cnt)),
+                    Some((cur_pair, cur_cnt)) => {
+                        if cnt > cur_cnt || (cnt == cur_cnt && pair < cur_pair) {
+                            best_pair = Some((pair, cnt));
+                        }
+                    }
+                }
+            }
+
+            let Some(((left_id, right_id), _)) = best_pair else {
+                break;
+            };
+
+            let mut merged_bytes = tok.decoder.get(&left_id).cloned().unwrap_or_default();
+            if let Some(rb) = tok.decoder.get(&right_id) {
+                merged_bytes.extend_from_slice(rb);
+            }
+            let new_id = tok.next_id;
+            tok.add_merge_token(merged_bytes, new_id);
+
+            for seq in &mut sequences {
+                if seq.len() < 2 {
+                    continue;
+                }
+                let mut next_seq = Vec::with_capacity(seq.len());
+                let mut i = 0;
+                while i < seq.len() {
+                    if i + 1 < seq.len() && seq[i] == left_id && seq[i + 1] == right_id {
+                        next_seq.push(new_id);
+                        i += 2;
+                    } else {
+                        next_seq.push(seq[i]);
+                        i += 1;
+                    }
+                }
+                *seq = next_seq;
+            }
+        }
+
+        tok
+    }
+
+    pub fn add_merge_token(&mut self, token_bytes: Vec<u8>, rank: u32) {
+        if rank >= self.next_id {
+            self.next_id = rank.saturating_add(1);
+        }
+        self.encoder.insert(token_bytes.clone(), rank);
+        self.decoder.insert(rank, token_bytes);
+    }
+
+    pub fn register_special_token(&mut self, literal: &str, token_id: u32) {
+        let s = String::from(literal);
+        self.special_to_id.insert(s.clone(), token_id);
+        self.id_to_special.insert(token_id, s);
+        self.special_sorted = self
+            .special_to_id
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        // Longest literal first, lexicographical tie-breaker for deterministic matching
+        self.special_sorted
+            .sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.encoder.len() + self.special_to_id.len()
+    }
+
+    pub fn mode(&self) -> PreTokenizerMode {
+        self.mode
+    }
+
+    /// Encodes `text` ignoring special token literals (treating them as ordinary text).
+    pub fn encode_ordinary(&self, text: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        self.encode_ordinary_into(text, &mut out);
+        out
+    }
+
+    /// Encodes `text` into BPE token IDs, optionally recognizing registered special tokens.
+    pub fn encode(&self, text: &str, allow_special: bool) -> Vec<u32> {
+        if !allow_special || self.special_sorted.is_empty() {
+            return self.encode_ordinary(text);
+        }
+
+        let mut out = Vec::new();
+        let mut remaining = text;
+        while !remaining.is_empty() {
+            let mut earliest: Option<(usize, usize, u32)> = None;
+            for (lit, id) in &self.special_sorted {
+                if let Some(pos) = remaining.find(lit.as_str()) {
+                    match earliest {
+                        None => earliest = Some((pos, lit.len(), *id)),
+                        Some((best_pos, best_len, _)) => {
+                            if pos < best_pos || (pos == best_pos && lit.len() > best_len) {
+                                earliest = Some((pos, lit.len(), *id));
+                            }
+                        }
+                    }
+                }
+            }
+
+            match earliest {
+                Some((pos, len, id)) => {
+                    if pos > 0 {
+                        self.encode_ordinary_into(&remaining[..pos], &mut out);
+                    }
+                    out.push(id);
+                    remaining = &remaining[pos + len..];
+                }
+                None => {
+                    self.encode_ordinary_into(remaining, &mut out);
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn count_tokens(&self, text: &str, allow_special: bool) -> usize {
+        self.encode(text, allow_special).len()
+    }
+
+    fn encode_ordinary_into(&self, text: &str, out: &mut Vec<u32>) {
+        if text.is_empty() {
+            return;
+        }
+        match self.mode {
+            PreTokenizerMode::Cl100kUnicode => {
+                for piece in pre_tokenize_cl100k(text) {
+                    self.bpe_encode_piece(piece.as_bytes(), out);
+                }
+            }
+            PreTokenizerMode::ByteLevelRaw => {
+                self.bpe_encode_piece(text.as_bytes(), out);
+            }
+        }
+    }
+
+    /// Exact rank-ordered byte-pair merge over `piece` (matching `tiktoken`'s `byte_pair_merge`).
+    fn bpe_encode_piece(&self, piece: &[u8], out: &mut Vec<u32>) {
+        if piece.is_empty() {
+            return;
+        }
+        if let Some(&direct_id) = self.encoder.get(piece) {
+            out.push(direct_id);
+            return;
+        }
+        if piece.len() == 1 {
+            if let Some(&id) = self.encoder.get(piece) {
+                out.push(id);
+            }
+            return;
+        }
+
+        // `parts` stores (start_byte_offset, rank_of_merge_with_next_part), plus a sentinel (piece.len(), u32::MAX).
+        let mut parts: Vec<(usize, u32)> = Vec::with_capacity(piece.len() + 1);
+        let mut i = 0;
+        while i < piece.len() {
+            let rank = if i + 1 < piece.len() {
+                self.encoder
+                    .get(&piece[i..i + 2])
+                    .copied()
+                    .unwrap_or(u32::MAX)
+            } else {
+                u32::MAX
+            };
+            parts.push((i, rank));
+            i += 1;
+        }
+        parts.push((piece.len(), u32::MAX));
+
+        let get_pair_rank = |parts: &[(usize, u32)], idx: usize| -> u32 {
+            if idx + 2 < parts.len() {
+                let start = parts[idx].0;
+                let end = parts[idx + 2].0;
+                self.encoder
+                    .get(&piece[start..end])
+                    .copied()
+                    .unwrap_or(u32::MAX)
+            } else {
+                u32::MAX
+            }
+        };
+
+        loop {
+            let mut min_rank = u32::MAX;
+            let mut min_idx = 0usize;
+            let mut k = 0;
+            while k + 1 < parts.len() {
+                let r = parts[k].1;
+                if r < min_rank {
+                    min_rank = r;
+                    min_idx = k;
+                }
+                k += 1;
+            }
+            if min_rank == u32::MAX {
+                break;
+            }
+
+            // Merge `parts[min_idx]` with `parts[min_idx + 1]` by removing the boundary `min_idx + 1`.
+            parts.remove(min_idx + 1);
+            parts[min_idx].1 = get_pair_rank(&parts, min_idx);
+            if min_idx > 0 {
+                parts[min_idx - 1].1 = get_pair_rank(&parts, min_idx - 1);
+            }
+        }
+
+        let mut p = 0;
+        while p + 1 < parts.len() {
+            let slice = &piece[parts[p].0..parts[p + 1].0];
+            if let Some(&id) = self.encoder.get(slice) {
+                out.push(id);
+            } else {
+                for &b in slice {
+                    if let Some(&bid) = self.encoder.get(&[b][..]) {
+                        out.push(bid);
+                    }
+                }
+            }
+            p += 1;
+        }
+    }
+
+    pub fn decode_bytes(&self, tokens: &[u32]) -> Result<Vec<u8>, TokenizerError> {
+        let mut out = Vec::with_capacity(tokens.len() * 4);
+        for &id in tokens {
+            if let Some(bytes) = self.decoder.get(&id) {
+                out.extend_from_slice(bytes);
+            } else if let Some(spec) = self.id_to_special.get(&id) {
+                out.extend_from_slice(spec.as_bytes());
+            } else {
+                return Err(TokenizerError::UnknownTokenId(id));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn decode_strict(&self, tokens: &[u32]) -> Result<String, TokenizerError> {
+        let bytes = self.decode_bytes(tokens)?;
+        String::from_utf8(bytes).map_err(|_| TokenizerError::InvalidUtf8)
+    }
+
+    pub fn decode_lossy(&self, tokens: &[u32]) -> Result<String, TokenizerError> {
+        let bytes = self.decode_bytes(tokens)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BpeTokenizer, PreTokenizerMode, pre_tokenize_cl100k};
+
+    #[test]
+    fn cl100k_pretokenizer_splits_contractions_digits_and_unicode() {
+        let chunks = pre_tokenize_cl100k("We're testing 12345 tokens!\n  {\"ok\": true}");
+        assert_eq!(
+            chunks,
+            vec![
+                "We", "'re", " testing", " ", "123", "45", " tokens", "!\n", " ", " {\"", "ok",
+                "\":", " true", "}"
+            ]
+        );
+    }
+
+    #[test]
+    fn default_bpe_special_tokens_and_tiktoken_roundtrip() {
+        let tok = BpeTokenizer::default_english_bpe();
+        let prompt =
+            "<|im_start|>user\nExplain the model token usage for 🚀 2026!<|im_end|>\n";
+
+        let ids_with_special = tok.encode(prompt, true);
+        assert_eq!(ids_with_special[0], 100_264);
+        assert!(ids_with_special.contains(&100_265));
+        assert!(ids_with_special.len() < prompt.len());
+
+        let ids_ordinary = tok.encode_ordinary(prompt);
+        assert!(!ids_ordinary.contains(&100_264));
+        assert!(ids_ordinary.len() > ids_with_special.len());
+
+        assert_eq!(tok.decode_strict(&ids_with_special).unwrap(), prompt);
+        assert_eq!(tok.decode_strict(&ids_ordinary).unwrap(), prompt);
+
+        // Export to .tiktoken format and reload!
+        let serialized = tok.to_tiktoken();
+        let mut reloaded =
+            BpeTokenizer::from_tiktoken(&serialized, PreTokenizerMode::Cl100kUnicode).unwrap();
+        reloaded.register_special_token("<|im_start|>", 100_264);
+        reloaded.register_special_token("<|im_end|>", 100_265);
+        assert_eq!(reloaded.encode(prompt, true), ids_with_special);
+    }
+
+    #[test]
+    fn deterministic_bpe_trainer_compresses_repeated_corpus() {
+        let corpus = "alpha beta alpha beta alpha beta gamma delta alpha beta ";
+        let trained = BpeTokenizer::train_bpe(corpus, 272, PreTokenizerMode::Cl100kUnicode);
+        assert!(trained.vocab_size() > 256);
+        let ids = trained.encode_ordinary(corpus);
+        assert!(ids.len() < corpus.len() / 2);
+        assert_eq!(trained.decode_strict(&ids).unwrap(), corpus);
+    }
+}
